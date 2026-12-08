@@ -1,0 +1,1519 @@
+#!/usr/bin/env bash
+# claude-usage - token usage dashboard for Claude Code.
+# One file. Subcommands:
+#   claude-usage            interactive TUI (projects -> sessions -> models)
+#   claude-usage report     plain-text report (--project, --since, --csv)
+#   claude-usage limits     5-hour / 7-day account window usage and reset times
+#   claude-usage doctor     check dependencies, data and status line hook
+#   claude-usage install-snapshot   wire the rate-limit snapshot into the status line
+#   claude-usage install    copy this script to ~/.local/bin/claude-usage
+#   claude-usage help
+#
+# Env overrides: CLAUDE_HOME (~/.claude), CLAUDE_PROJECTS, CLAUDE_USAGE_DIR (~/.claude-usage),
+#                CLAUDE_RATE_LIMITS, NO_COLOR
+# Needs: bash, python3, awk, jq (only for the status line hook), tput.
+
+VERSION="1.0.0"
+CLAUDE_HOME="${CLAUDE_HOME:-$HOME/.claude}"
+ROOT="${CLAUDE_PROJECTS:-$CLAUDE_HOME/projects}"
+DATA_DIR="${CLAUDE_USAGE_DIR:-$HOME/.claude-usage}"
+RATEF="${CLAUDE_RATE_LIMITS:-$DATA_DIR/rate-limits.json}"
+PRICE_FILE="${CLAUDE_USAGE_PRICES:-$DATA_DIR/prices.tsv}"
+DELDIR="$DATA_DIR/deleted-sessions"
+TMP=""
+TUI_ON=0
+COLOR_ON=0
+ESC_WAIT=1
+TICK="${CLAUDE_USAGE_TICK:-3}"   # TUI data-reload interval, in animation frames (1 frame = 1 s)
+LAST=""
+# table sort state. Columns: label, sort column in projects.tsv / psess.tsv, numeric flag.
+# Direction: d = descending, a = ascending. Default: LAST MESSAGE, descending.
+PCOLS=("PROJECT" "SESSIONS" "MESSAGES" "INPUT" "OUTPUT" "EST.COST" "LAST MESSAGE" "SHARE")
+PSK=(1 2 3 4 5 10 9 5)
+PNUM=(0 1 1 1 1 1 0 1)
+SCOLS=("TITLE" "ID" "STARTED" "MESSAGES" "OUTPUT" "EST.COST" "LAST MESSAGE" "SHARE")
+SSK=(10 2 8 3 5 11 9 5)
+SNUM=(0 0 0 1 1 1 0 1)
+PS_COL=6; PS_DIR=d; SS_COL=6; SS_DIR=d
+HDR_Y=0; HDR_T=""
+CHG_P=""; CHG_S=""; CHG_M=""; CHG_TICK=-1000   # rows changed by the last reload (|name|...|), and TICKS at that reload
+(( BASH_VERSINFO[0] >= 4 )) && ESC_WAIT=0.05
+# TUI animation step: 0.25 s on bash 4+ (fractional read -t), else 1 s (bash 3.2 only takes integers)
+ANIM_SUB=1; ANIM_DT=1
+(( BASH_VERSINFO[0] >= 4 )) && { ANIM_SUB=4; ANIM_DT=0.25; }
+: "${TERM:=xterm-256color}"
+
+die() { echo "claude-usage: $*" >&2; exit 1; }
+
+cleanup() {
+  if (( TUI_ON )); then
+    tput cnorm 2>/dev/null
+    printf '\033[?1006l\033[?1000l' 2>/dev/null
+    tput rmcup 2>/dev/null
+    [ -n "$SAVED_STTY" ] && stty "$SAVED_STTY" 2>/dev/null
+  fi
+  [ -n "$TMP" ] && rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# ---------- colors (off when not a terminal or NO_COLOR is set) ----------
+init_colors() {
+  if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    COLOR_ON=1
+    R=$'\033[0m'; B=$'\033[1m'; EOL=$'\033[K'
+    WHITE=$'\033[38;5;255m'; GRY=$'\033[38;5;245m'
+    ACC=$'\033[38;5;173m'; BLUE=$ACC          # Claude orange: titles, accents
+    CYAN=$'\033[38;5;215m'; MAG=$'\033[38;5;209m'; TAN=$'\033[38;5;180m'
+    GRN=$'\033[38;5;114m'; YEL=$'\033[38;5;222m'; RED=$'\033[38;5;203m'
+    KEYBG=$'\033[48;5;173m'; KEYFG=$'\033[38;5;16m'
+    BG_HDR=""; BG_SEL=$'\033[48;5;130m'; GRID=$'\033[38;5;239m'
+  else
+    COLOR_ON=0
+    R=""; B=""; EOL=""; WHITE=""; GRY=""; BLUE=""; CYAN=""; MAG=""; TAN=""; GRN=""; YEL=""; RED=""; ACC=""
+    KEYBG=""; KEYFG=""; BG_HDR=""; BG_SEL=""; GRID=""
+  fi
+}
+
+# project palette: each project gets a color hashed from its name (stable across runs)
+PAL=(173 209 215 180 137 216 166 222 202 144 167 223 130 208 179 174 218 109)
+pcolor() {
+  if (( COLOR_ON )); then
+    local h; h=$(printf '%s' "$1" | cksum | awk '{print $1}')
+    PC=$'\033[38;5;'"${PAL[h % ${#PAL[@]}]}"'m'
+  else
+    PC=""
+  fi
+}
+
+mcolor() {  # model name -> C
+  case "$1" in
+    *opus*)   C=$MAG ;;
+    *sonnet*) C=$CYAN ;;
+    *haiku*)  C=$TAN ;;
+    *)        C=$YEL ;;
+  esac
+}
+
+# ---------- helpers ----------
+money() {   # micro-USD integer -> M, e.g. $12.34 / $0.123 / <$0.001
+  local u=${1:-0}
+  if   (( u >= 1000000 )); then printf -v M '$%d.%02d' $((u/1000000)) $((u%1000000/10000))
+  elif (( u >= 1000 ));    then printf -v M '$0.%03d' $((u/1000))
+  elif (( u > 0 ));        then M='<$0.001'
+  else M='$0'; fi
+}
+
+human() {   # number -> H
+  local n=${1:-0}
+  if   (( n >= 1000000000 )); then printf -v H "%d.%02dB" $((n/1000000000)) $((n%1000000000/10000000))
+  elif (( n >= 1000000 ));    then printf -v H "%d.%dM"  $((n/1000000))    $((n%1000000/100000))
+  elif (( n >= 1000 ));       then printf -v H "%d.%dK"  $((n/1000))       $((n%1000/100))
+  else H=$n; fi
+}
+
+bar() {     # value max width -> BAR
+  local v=$1 m=$2 w=$3 n=0 s="" i
+  (( m > 0 )) && n=$(( v * w / m ))
+  (( v > 0 && n == 0 )) && n=1
+  for (( i = 0; i < n; i++ )); do s+="█"; done
+  BAR=$s
+}
+
+add() { BODY[FN]="$1"; FN=$(( FN + 1 )); }
+
+# fit SEL/OFF into a list of N rows; sets VIS
+fit() {   # rows of a ruled list: 9 header + column head + rule + 2 per row - 1 + bottom rule + 3 footer
+  local n=$1 rows
+  rows=$TROWS
+  VIS=$(( (rows - 15) / 2 )); (( VIS < 2 )) && VIS=2
+  (( SEL < 0 )) && SEL=0
+  (( n > 0 && SEL > n - 1 )) && SEL=$(( n - 1 ))
+  (( SEL < OFF )) && OFF=$SEL
+  (( SEL >= OFF + VIS )) && OFF=$(( SEL - VIS + 1 ))
+  (( OFF < 0 )) && OFF=0
+}
+
+# ---------- data extraction (embedded python; writes TSV into $TMP) ----------
+# Env: CU_SINCE=YYYY-MM-DD (local) optional, CU_CSV=path optional
+extract() {
+  cat > "$TMP/extract.py" <<'PY'
+import glob, json, os, sys, csv, time
+from datetime import datetime
+
+root, out = sys.argv[1], sys.argv[2]
+RATEF = sys.argv[3] if len(sys.argv) > 3 else ""
+SINCE = None
+if os.environ.get("CU_SINCE"):
+    SINCE = datetime.fromisoformat(os.environ["CU_SINCE"]).timestamp()
+CSV_PATH = os.environ.get("CU_CSV", "")
+
+def short(p):
+    p = p.replace("-Users-", "~/", 1)
+    p = p.replace("~/" + os.environ.get("USER", "") + "-", "~/", 1)
+    for a, b in (("Documents-Personal-", "P/"), ("Documents-Development-", "D/"), ("Documents-", "Docs/")):
+        p = p.replace(a, b)
+    return p
+
+def num(x):
+    try: return int(x or 0)
+    except (TypeError, ValueError): return 0
+
+def ep(t):
+    if t is None or t == "": return None
+    if isinstance(t, (int, float)): return float(t)
+    try: return datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp()
+    except ValueError: return None
+
+def loc(x):  return datetime.fromtimestamp(x).strftime("%Y-%m-%d %H:%M") if x else "-"
+def left(s):
+    if s <= 0: return "passed"
+    d, h, m = int(s // 86400), int(s % 86400 // 3600), int(s % 3600 // 60)
+    return f"{d}d{h:02d}h" if d else (f"{h}h{m:02d}m" if h else f"{m}m")
+
+PRICE_HDR = ["model", "input", "output", "cache_w_5m", "cache_w_1h", "cache_read",
+             "tier_over", "tier_input", "tier_output", "tier_cache_w_5m", "tier_cache_w_1h", "tier_cache_read"]
+# USD per million tokens. tier_over = prompt tokens above which the tier_* prices apply (0 = no tier).
+PRICE_DEFAULTS = [
+    ("claude-opus-5-5",   4,  20, 5,     8,    0.20, 0, 0, 0, 0, 0, 0),
+    ("claude-opus-5",     5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
+    ("claude-opus-4-8",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
+    ("claude-opus-4-7",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
+    ("claude-opus-4-6",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
+    ("claude-opus-4-5",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
+    ("claude-sonnet-5-5", 2,  10, 2.5,   4,    0.10, 0, 0, 0, 0, 0, 0),
+    ("claude-sonnet-5",   2,  10, 2.5,   4,    0.20, 0, 0, 0, 0, 0, 0),
+    ("claude-sonnet-4-6", 3,  15, 3.75,  6,    0.30, 0, 0, 0, 0, 0, 0),
+    ("claude-haiku-5-5",  0.10, 0.50, 0.125, 0.20, 0.01, 100000, 0.50, 2.50, 0.625, 1, 0.05),
+    ("claude-haiku-4-5",  1,  5,  1.25,  2,    0.10, 0, 0, 0, 0, 0, 0),
+    ("claude-fable-5-2",  8,  40, 10,    16,   0.20, 0, 0, 0, 0, 0, 0),
+    ("claude-mythos-5-2", 8,  40, 10,    16,   0.20, 0, 0, 0, 0, 0, 0),
+    ("claude-fable-5-1",  10, 50, 12.5,  20,   0.25, 0, 0, 0, 0, 0, 0),
+    ("claude-mythos-5-1", 10, 50, 12.5,  20,   0.25, 0, 0, 0, 0, 0, 0),
+    ("claude-fable-5",    10, 50, 12.5,  20,   1.00, 0, 0, 0, 0, 0, 0),
+    ("claude-mythos-5",   10, 50, 12.5,  20,   1.00, 0, 0, 0, 0, 0, 0),
+]
+PRICES = {}
+def load_prices():
+    path = os.environ.get("CU_PRICES", "")
+    if not path:
+        return
+    if not os.path.exists(path):              # first run: write the editable defaults
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# USD per million tokens. Edit freely. tier_over=0 means no prompt-size tier.\n")
+                f.write("\t".join(PRICE_HDR) + "\n")
+                for r in PRICE_DEFAULTS:
+                    f.write("\t".join(str(x) for x in r) + "\n")
+        except OSError:
+            return
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or line.startswith("model\t"):
+                    continue
+                p = line.split("\t")
+                if len(p) < 12:
+                    continue
+                try:
+                    PRICES[p[0]] = [float(x) for x in p[1:12]]
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+load_prices()
+
+def cost_micro(model, i, o, cr, c5, c1):
+    """Estimated cost of one API message in micro-USD (price per MTok x tokens). None if unpriced."""
+    p = PRICES.get(model)
+    if p is None:
+        return None
+    prompt = i + cr + c5 + c1
+    if p[5] > 0 and prompt > p[5]:
+        inp, out, w5, w1, rd = p[6], p[7], p[8], p[9], p[10]
+    else:
+        inp, out, w5, w1, rd = p[0], p[1], p[2], p[3], p[4]
+    return round(i * inp + o * out + cr * rd + c5 * w5 + c1 * w1)
+
+unpriced = {}
+recs, titles = {}, {}
+# Per-file cache (CU_CACHE): a transcript is re-parsed only when its size or mtime changed.
+# Costs are computed below from the current price table, so cached data never goes stale on prices.
+CACHE_PATH = os.environ.get("CU_CACHE", "")
+use_cache = bool(CACHE_PATH) and SINCE is None and not CSV_PATH
+cache = {}
+if use_cache:
+    try:
+        with open(CACHE_PATH, encoding="utf-8") as f:
+            blob = json.load(f)
+        if isinstance(blob, dict) and blob.get("v") == 1:
+            cache = blob.get("files", {})
+    except (OSError, ValueError):
+        cache = {}
+new_cache, dirty = {}, False
+
+def parse_file(path):
+    """-> (items, titles) or (None, None) if unreadable. items: [key, model, ts, i, o, cr, cw, c5, c1]."""
+    items, tt = [], {}
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    with fh:
+        for n, line in enumerate(fh):
+            try: d = json.loads(line)
+            except ValueError: continue
+            t = d.get("type")
+            if t == "custom-title":  tt["custom"] = d.get("customTitle") or ""
+            elif t == "ai-title":    tt["ai"] = d.get("aiTitle") or ""
+            elif t == "last-prompt": tt["last"] = d.get("lastPrompt") or ""
+            m = d.get("message")
+            if not isinstance(m, dict) or not isinstance(m.get("usage"), dict): continue
+            ts = d.get("timestamp") or ""
+            if SINCE is not None:
+                tt_ep = ep(ts)
+                if tt_ep is None or tt_ep < SINCE: continue
+            u = m["usage"]
+            key = m.get("id") or d.get("uuid") or ("line:%s:%d" % (path, n))   # dedupe: one usage per API message
+            cw = num(u.get("cache_creation_input_tokens"))
+            cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
+            c5, c1 = num(cc.get("ephemeral_5m_input_tokens")), num(cc.get("ephemeral_1h_input_tokens"))
+            if c5 + c1 == 0: c5 = cw          # no 5m/1h breakdown: treat all as 5m
+            items.append([key, m.get("model") or "unknown", ts, num(u.get("input_tokens")),
+                          num(u.get("output_tokens")), num(u.get("cache_read_input_tokens")), cw, c5, c1])
+    return items, tt
+
+for path in sorted(glob.glob(os.path.join(root, "*", "*.jsonl"))):
+    proj = os.path.basename(os.path.dirname(path))
+    sess = os.path.splitext(os.path.basename(path))[0]
+    if use_cache:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        sig = [st.st_size, st.st_mtime_ns]
+        ent = cache.get(path)
+        if ent and ent.get("sig") == sig:
+            items, tt = ent["items"], ent["titles"]
+        else:
+            items, tt = parse_file(path)
+            if items is None: continue
+            ent = {"sig": sig, "items": items, "titles": tt}
+            dirty = True
+        new_cache[path] = ent
+    else:
+        items, tt = parse_file(path)
+        if items is None: continue
+    if tt: titles.setdefault((proj, sess), {}).update(tt)
+    for key, model, ts, i, o, cr, cw, c5, c1 in items:
+        recs[key] = (proj, sess, model, ts, i, o, cr, cw, c5, c1)
+
+for key, (proj, sess, model, ts, i, o, cr, cw, c5, c1) in list(recs.items()):
+    cost = cost_micro(model, i, o, cr, c5, c1)
+    if cost is None:
+        cost = 0; unpriced[model] = unpriced.get(model, 0) + 1
+    recs[key] = (proj, sess, model, ts, i, o, cr, cw, cost)
+
+if use_cache and (dirty or len(new_cache) != len(cache)):
+    try:
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "files": new_cache}, f)
+        os.replace(tmp, CACHE_PATH)
+    except OSError:
+        pass
+
+models, sessions = {}, {}
+def acc(store, k, ts, i, o, cr, cw, cost):
+    a = store.get(k)
+    if a is None:
+        a = store[k] = {"n": 0, "i": 0, "o": 0, "cr": 0, "cw": 0, "c": 0, "f": "", "l": ""}
+    a["n"] += 1; a["i"] += i; a["o"] += o; a["cr"] += cr; a["cw"] += cw; a["c"] += cost
+    if ts:
+        if not a["f"] or ts < a["f"]: a["f"] = ts
+        if ts > a["l"]: a["l"] = ts
+
+for proj, sess, model, ts, i, o, cr, cw, cost in recs.values():
+    acc(models, (proj, sess, model), ts, i, o, cr, cw, cost)
+    acc(sessions, (proj, sess), ts, i, o, cr, cw, cost)
+
+def fts(t): return t[:16].replace("T", " ") if t else "-"
+def row(*xs): return "\t".join(str(x) for x in xs) + "\n"
+def clean(s, n=40):
+    s = " ".join(str(s or "").split())
+    return s[:n] if s else "(no title)"
+def title_of(key):
+    t = titles.get(key, {})
+    return clean(t.get("custom") or t.get("ai") or t.get("last"))
+
+with open(os.path.join(out, "models.tsv"), "w", encoding="utf-8") as f:
+    for (p, s, m), a in models.items():
+        f.write(row(short(p), s, m, a["n"], a["i"], a["o"], a["cr"], a["cw"], a["c"]))
+with open(os.path.join(out, "sessions.tsv"), "w", encoding="utf-8") as f:
+    for (p, s), a in sorted(sessions.items(), key=lambda kv: -kv[1]["o"]):
+        f.write(row(short(p), s, a["n"], a["i"], a["o"], a["cr"], a["cw"], fts(a["f"]), fts(a["l"]), title_of((p, s)), a["c"]))
+
+if CSV_PATH:
+    with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["timestamp", "project", "session", "model", "input", "output", "cache_read",
+                    "cache_write", "est_cost_usd"])
+        for proj, sess, model, ts, i, o, cr, cw, cost in sorted(recs.values(), key=lambda r: r[3]):
+            w.writerow([ts, short(proj), sess, model, i, o, cr, cw, round(cost / 1e6, 6)])
+
+# ---- account limits: usage inside each window, from the status-line snapshot ----
+WINDOWS = [("5h", "five_hour", 5 * 3600), ("7d", "seven_day", 7 * 86400)]
+snap = None
+try:
+    if RATEF and os.path.exists(RATEF):
+        snap = json.load(open(RATEF, encoding="utf-8"))
+except (OSError, ValueError):
+    snap = None
+
+now = time.time()
+meta_rows, win_rows, sess_rows = [], [], []
+if snap and isinstance(snap.get("rate_limits"), dict):
+    upd = float(snap.get("updated") or 0)
+    stale = 1 if now - upd > 1800 else 0
+    for label, key, span in WINDOWS:
+        w = snap["rate_limits"].get(key)
+        if not isinstance(w, dict):
+            meta_rows.append([label, "-", "-", "-", loc(upd), stale, "-", "nodata"]); continue
+        reset = ep(w.get("resets_at"))
+        pct = w.get("used_percentage")
+        pct = "-" if pct is None else pct
+        if reset is None:
+            meta_rows.append([label, pct, "-", "-", loc(upd), stale, "-", "noreset"]); continue
+        start = reset - span
+        agg, sagg = {}, {}
+        for proj, sess, model, ts, i, o, cr, cw, cost in recs.values():
+            t = ep(ts)
+            if t is None or t < start or t > now: continue
+            a = agg.setdefault(model, [0, 0, 0, 0, 0, 0])
+            a[0] += 1; a[1] += i; a[2] += o; a[3] += cr; a[4] += cw; a[5] += cost
+            s = sagg.setdefault((proj, sess), [0, 0, 0, 0, 0])
+            s[0] += 1; s[1] += i; s[2] += o; s[3] += cr; s[4] += cost
+        meta_rows.append([label, pct, loc(reset), left(reset - now), loc(upd), stale, loc(start), "ok"])
+        for model, a in sorted(agg.items(), key=lambda kv: -kv[1][2]):
+            win_rows.append([label, model] + a)
+        for (proj, sess), s in sorted(sagg.items(), key=lambda kv: -kv[1][4]):
+            sess_rows.append([label, short(proj), sess, title_of((proj, sess))] + s)
+
+with open(os.path.join(out, "unpriced.txt"), "w", encoding="utf-8") as f:
+    for model, n in unpriced.items():
+        f.write(row(n, model))
+
+with open(os.path.join(out, "limits_meta.tsv"), "w", encoding="utf-8") as f:
+    for r in meta_rows: f.write(row(*r))
+with open(os.path.join(out, "limits_rows.tsv"), "w", encoding="utf-8") as f:
+    for r in win_rows: f.write(row(*r))
+with open(os.path.join(out, "limits_sess.tsv"), "w", encoding="utf-8") as f:
+    for r in sess_rows: f.write(row(*r))
+PY
+  : > "$TMP/models.tsv"; : > "$TMP/sessions.tsv"
+  CU_PRICES="$PRICE_FILE" CU_CACHE="$DATA_DIR/extract-cache.json" python3 "$TMP/extract.py" "$ROOT" "$TMP" "$RATEF" 2>"$TMP/err"
+}
+
+# projects.tsv: proj, nsess, msgs, in, out, cr, cw, first, last  (sorted by out desc)
+# sort(1) arguments for the current sort state: P = projects.tsv, S = psess.tsv -> SORT_ARGS
+sort_args() {
+  local k num f=""
+  if [[ $1 == P ]]; then k=${PSK[PS_COL]}; num=${PNUM[PS_COL]}; [[ $PS_DIR == d ]] && f="r"
+  else k=${SSK[SS_COL]}; num=${SNUM[SS_COL]}; [[ $SS_DIR == d ]] && f="r"; fi
+  (( num )) && f="n$f"
+  SORT_ARGS=(-t $'\t' "-k$k,$k$f")
+}
+
+# projects.tsv: proj, nsess, msgs, in, out, cr, cw, first, last, cost  (sorted by the P sort state)
+build_projects() {
+  sort_args P
+  awk -F'\t' '{k=$1; c[k]++; n[k]+=$3; i[k]+=$4; o[k]+=$5; cr[k]+=$6; cw[k]+=$7; kc[k]+=$11
+               if($8!="-" && (f[k]=="" || $8<f[k])) f[k]=$8
+               if($9!="-" && $9>l[k]) l[k]=$9}
+       END{for(k in c) printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\n", k, c[k], n[k], i[k], o[k], cr[k], cw[k],
+                              (f[k]==""?"-":f[k]), (l[k]==""?"-":l[k]), kc[k]}' "$TMP/sessions.tsv" \
+    | sort "${SORT_ARGS[@]}" > "$TMP/projects.tsv"
+}
+
+load_all() {
+  ERR=""
+  touch "$TMP/stamp"; LAST=$(date +%H:%M:%S)
+  extract || ERR="$(head -1 "$TMP/err" 2>/dev/null)"
+  build_projects
+  load_projects_arrays
+}
+
+load_projects_arrays() {
+  NP=0; P_NAME=(); P_CNT=(); P_N=(); P_I=(); P_O=(); P_CR=(); P_CW=(); P_F=(); P_L=(); P_COL=(); P_K=()
+  while IFS=$'\t' read -r p c n i o cr cw f l k; do
+    P_NAME[NP]=$p; P_CNT[NP]=$c; P_N[NP]=$n; P_I[NP]=$i; P_O[NP]=$o
+    P_CR[NP]=$cr; P_CW[NP]=$cw; P_F[NP]=$f; P_L[NP]=$l; P_K[NP]=$k
+    pcolor "$p"; P_COL[NP]=$PC
+    NP=$(( NP + 1 ))
+  done < "$TMP/projects.tsv"
+  read -r TN TI TO TCR TCW TK < <(awk -F'\t' '{n+=$3;i+=$4;o+=$5;cr+=$6;cw+=$7;kc+=$10}
+        END{print n+0, i+0, o+0, cr+0, cw+0, kc+0}' "$TMP/projects.tsv")
+  UNPRICED=0
+  [[ -s "$TMP/unpriced.txt" ]] && UNPRICED=$(awk -F'\t' '{s+=$1} END{print s+0}' "$TMP/unpriced.txt")
+  (( NP == 0 )) && TO=0
+}
+
+# sessions of CUR_P loaded into S_* (sorted by out desc)
+# sessions of CUR_P loaded into S_* (sorted by out desc)
+open_project() {
+  CUR_P=${P_NAME[SEL]}
+  load_sessions_arrays
+  PO=${P_O[SEL]}; CUR_C=${P_COL[SEL]}
+  VIEW=sessions; SEL=0; OFF=0
+}
+
+# sessions of CUR_P (sorted by the S sort state) into S_*
+load_sessions_arrays() {
+  sort_args S
+  awk -F'\t' -v p="$CUR_P" '$1==p' "$TMP/sessions.tsv" | sort "${SORT_ARGS[@]}" > "$TMP/psess.tsv"
+  NS=0; S_SESS=(); S_N=(); S_I=(); S_O=(); S_CR=(); S_CW=(); S_F=(); S_L=(); S_T=(); S_K=()
+  while IFS=$'\t' read -r p s n i o cr cw f l t k; do
+    S_SESS[NS]=$s; S_N[NS]=$n; S_I[NS]=$i; S_O[NS]=$o
+    S_CR[NS]=$cr; S_CW[NS]=$cw; S_F[NS]=$f; S_L[NS]=$l; S_T[NS]=$t; S_K[NS]=$k
+    NS=$(( NS + 1 ))
+  done < "$TMP/psess.tsv"
+}
+
+# fade of a changed row: background 255 (white) -> 240 (grey) over 2 s, then none. Sets FLASH.
+flash_step() {
+  local age=$(( TICKS - CHG_TICK )) span=$(( 2 * ANIM_SUB )) bg fg
+  FLASH=""
+  (( age < 0 || age >= span )) && return
+  bg=$(( 255 - age * 15 / span ))
+  fg=255; (( bg > 247 )) && fg=16
+  FLASH=$'\033[48;5;'"$bg"$'m\033[38;5;'"$fg"'m'
+}
+
+# header label with the sort marker (▼ descending, ▲ ascending) on the sorted column
+hdr_label() {  # $1 = label, $2 = column index, $3 = P | S
+  local cur dir
+  if [[ $3 == P ]]; then cur=$PS_COL; dir=$PS_DIR; else cur=$SS_COL; dir=$SS_DIR; fi
+  if (( $2 == cur )); then
+    if [[ $dir == d ]]; then printf '%s ▼' "$1"; else printf '%s ▲' "$1"; fi
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# click on a header: sort by that column; the same column again flips the direction
+sort_by_column() {  # $1 = P | S, $2 = column index
+  local t=$1 i=$2 cur dir lbl
+  if [[ $t == P ]]; then cur=$PS_COL; dir=$PS_DIR; lbl=${PCOLS[i]}
+  else cur=$SS_COL; dir=$SS_DIR; lbl=${SCOLS[i]}; fi
+  if (( i == cur )); then
+    if [[ $dir == d ]]; then dir=a; else dir=d; fi
+  else
+    cur=$i
+    case $lbl in PROJECT|TITLE|ID) dir=a ;; *) dir=d ;; esac
+  fi
+  if [[ $t == P ]]; then
+    PS_COL=$cur; PS_DIR=$dir; build_projects; load_projects_arrays
+  else
+    SS_COL=$cur; SS_DIR=$dir; load_sessions_arrays
+  fi
+  SEL=0; OFF=0
+}
+
+# SGR mouse report ESC [ < b ; x ; y M (press) or m (release). A left press on a list header sorts.
+mouse_event() {
+  local body="${K#$'\033[<'}" ev b x y t i lo hit=-1
+  ev="${body%%[Mm]*}"                       # first report only: b;x;y
+  [[ ${body:${#ev}:1} == M ]] || return 0   # its terminator must be M (press)
+  IFS=';' read -r b x y <<< "$ev"
+  [[ $b == 0 ]] || return 0
+  case $VIEW in projects) t=P ;; sessions) t=S ;; *) return 0 ;; esac
+  [[ $HDR_T == "$t" ]] || return 0
+  (( y == HDR_Y )) || return 0
+  lo=3                                     # table left border is on screen column 3
+  for (( i = 0; i < ${#GW[@]}; i++ )); do  # column i spans [lo, lo + GW[i] + 3)
+    if (( x >= lo && x < lo + GW[i] + 3 )); then hit=$i; break; fi
+    lo=$(( lo + GW[i] + 3 ))
+  done
+  (( hit >= 0 )) && sort_by_column "$t" "$hit"
+}
+
+open_session() {   # model table for S_SESS[SEL]
+  DS=${S_SESS[SEL]}; DF=${S_F[SEL]}; DL=${S_L[SEL]}
+  awk -F'\t' -v p="$CUR_P" -v s="$DS" '$1==p && $2==s {print $3"\t"$4"\t"$5"\t"$6"\t"$7"\t"$8"\t"$9}' \
+      "$TMP/models.tsv" | sort -t$'\t' -k4,4nr > "$TMP/table.tsv"
+  TABLE="$TMP/table.tsv"
+  VIEW=detail; TITLE="$CUR_P  ›  ${S_T[SEL]}"; SUB="${DS:0:8}   started $DF   last $DL"
+}
+
+open_global() {
+  awk -F'\t' '{k=$3; n[k]+=$4; i[k]+=$5; o[k]+=$6; cr[k]+=$7; cw[k]+=$8; kc[k]+=$9}
+        END{for(k in n) printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\n", k, n[k], i[k], o[k], cr[k], cw[k], kc[k]}' \
+      "$TMP/models.tsv" | sort -t$'\t' -k4,4nr > "$TMP/global.tsv"
+  TABLE="$TMP/global.tsv"
+  VIEW=global; TITLE="All projects"; SUB="by model"
+  SEL=0; OFF=0
+}
+
+# ---------- rendering ----------
+header() {   # $1 = breadcrumb, $2 = crumb color. Fixed 9 rows: icon left, stats right, blank.
+  human "$TI";  local hi=$H; human "$TO";  local ho=$H
+  human "$TCR"; local hcr=$H; human "$TCW"; local hcw=$H
+  money "$TK";  local mk=$M
+  local -a L=()
+  # the mascot blinks once per second; the live dot pulses at every animation step
+  local blink=0 dot
+  local -a dots=("·" "•" "●" "•")
+  dot="${dots[TICKS % 4]}"
+  case $(( FRAME % 10 )) in 7|9) blink=1 ;; 8) blink=2 ;; esac
+  # title: one row, terminal's bold font (the 2-row block font cannot fit in one row legibly)
+  L[0]="${ACC}▍${R} ${WHITE}${B}CLAUDE CODE USAGE ${R}${GRN}${dot}${R}"
+  L[1]="${GRY}v${VERSION}${R}"
+  L[2]="${2:-$ACC}${B}$1${R}"
+  L[3]=""
+  L[4]="${GRY}Messages ${WHITE}${B}${TN}${R}      ${GRY}Input ${WHITE}${B}${hi}${R}      ${GRY}Output ${WHITE}${B}${ho}${R}"
+  L[5]="${GRY}Cache Read ${WHITE}${B}${hcr}${R}      ${GRY}Cache Write ${WHITE}${B}${hcw}${R}"
+  L[6]="${GRY}Est Cost Overall ${ACC}${B}${mk}${R}      ${GRY}Projects ${WHITE}${B}${NP}${R}"
+  L[7]=""
+  [[ -n "$ERR" ]] && L[7]="${RED}extract error: $ERR${R}"
+  local r c s
+  local -a IC=("${ICON_CELL[@]}")
+  case $blink in 1) IC=("${ICON_CELL_HALF[@]}") ;; 2) IC=("${ICON_CELL_BLINK[@]}") ;; esac
+  for (( r = 0; r < ICON_CH_H; r++ )); do
+    s=""
+    for (( c = 0; c < ICON_W; c++ )); do s+="${IC[r*ICON_W+c]}"; done
+    add "  ${ACC}${s}${R}    ${L[r]}"
+  done
+  add ""
+}
+
+# ---------- ruled tables ----------
+# Layout is set per table: GW (column widths), GA (l|r alignment; the last column is raw),
+# GT (cell text) and GC (cell colour). tbl_row/tbl_rule draw one line each into BODY.
+tbl_rule() {  # $1 = colour of the rule, $2 = top | bottom | mid (default mid): outlined cells
+  local i d out="" l m r
+  case ${2:-mid} in
+    top)    l="┌"; m="┬"; r="┐" ;;
+    bottom) l="└"; m="┴"; r="┘" ;;
+    *)      l="├"; m="┼"; r="┤" ;;
+  esac
+  out+="$l"
+  for (( i = 0; i < ${#GW[@]}; i++ )); do
+    printf -v d '%*s' "$(( GW[i] + 2 ))" ''
+    out+="${d// /─}"
+    (( i < ${#GW[@]} - 1 )) && out+="$m"
+  done
+  out+="$r"
+  add "${1}${out}${R}"
+}
+
+tbl_row() {  # $1 = row background prefix ('' or BG_SEL...); every cell is boxed: │ text │
+  local i t pad out="${GRID}│${R}"
+  local last=$(( ${#GW[@]} - 1 ))
+  for (( i = 0; i <= last; i++ )); do
+    t="${GT[i]}"
+    (( ${#t} > GW[i] )) && t="${t:0:GW[i]}"
+    # pad by character count: printf width counts bytes in bash 3.2, which breaks on █ ▸ etc.
+    printf -v pad '%*s' "$(( GW[i] - ${#t} ))" ''
+    if [[ ${GA[i]} == r ]]; then pad="$pad$t"; else pad="$t$pad"; fi
+    out+="${1} ${GC[i]}${pad}${R}${1} ${GRID}│${R}"
+  done
+  add "$out"
+}
+
+# list column-header line
+colhead() { add "${B}${GRY}$1${R}"; }
+
+render_projects() {
+  local j cols barw maxo=0 ci co cc name lm hi fl
+  local -a hd=()
+  cols=$TCOLS
+  fit "$NP"
+  header "Projects  ($NP)" "$ACC"
+  if (( NP == 0 )); then add "${YEL}  no usage records under $ROOT"; return; fi
+  barw=$(( cols - 110 )); (( barw < 4 )) && barw=4; (( barw > 24 )) && barw=24
+  GW=(22 10 10 8 10 10 14 "$barw"); GA=(l r r r r r l l)
+  for (( j = 0; j < NP; j++ )); do (( P_O[j] > maxo )) && maxo=${P_O[j]}; done
+  flash_step
+  for (( hi = 0; hi < ${#PCOLS[@]}; hi++ )); do hd+=("$(hdr_label "${PCOLS[hi]}" "$hi" P)"); done
+  GT=("${hd[@]}")
+  GC=("${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}")
+  tbl_rule "$GRID" top
+  HDR_Y=$(( FN + 2 )); HDR_T=P
+  tbl_row ""
+  tbl_rule "$GRID"
+  for (( j = OFF; j < NP && j < OFF + VIS; j++ )); do
+    human "${P_I[j]}";  ci=$H
+    human "${P_O[j]}";  co=$H
+    money "${P_K[j]}";  cc=$M
+    bar "${P_O[j]}" "$maxo" "$barw"
+    name="${P_NAME[j]:0:20}"
+    lm="${P_L[j]:5:11}"; [[ -z $lm ]] && lm="-"
+    fl=""; [[ $CHG_P == *"|${P_NAME[j]}|"* ]] && fl="$FLASH"
+    if (( j == SEL )); then
+      GT=("▸ $name" "${P_CNT[j]}" "${P_N[j]}" "$ci" "$co" "$cc" "$lm" "$BAR")
+      GC=("${WHITE}${B}" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}")
+      tbl_row "$BG_SEL"
+    else
+      GT=("$name" "${P_CNT[j]}" "${P_N[j]}" "$ci" "$co" "$cc" "$lm" "$BAR")
+      GC=("${P_COL[j]}${B}" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${GRY}$fl" "${P_COL[j]}")
+      tbl_row ""
+    fi
+    (( j < NP - 1 && j < OFF + VIS - 1 )) && tbl_rule "$GRID"
+  done
+  tbl_rule "$GRID" bottom
+}
+
+render_sessions() {
+  local j cols barw maxo=0 co cc lm hi fl
+  local -a hd=()
+  cols=$TCOLS
+  fit "$NS"
+  header "$CUR_P" "$ACC"
+  if (( NS == 0 )); then add "${YEL}  no sessions"; return; fi
+  barw=$(( cols - 103 )); (( barw < 4 )) && barw=4; (( barw > 24 )) && barw=24
+  GW=(14 8 11 10 10 10 14 "$barw"); GA=(l l l r r r l l)
+  for (( j = 0; j < NS; j++ )); do (( S_O[j] > maxo )) && maxo=${S_O[j]}; done
+  flash_step
+  for (( hi = 0; hi < ${#SCOLS[@]}; hi++ )); do hd+=("$(hdr_label "${SCOLS[hi]}" "$hi" S)"); done
+  GT=("${hd[@]}")
+  GC=("${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}")
+  tbl_rule "$GRID" top
+  HDR_Y=$(( FN + 2 )); HDR_T=S
+  tbl_row ""
+  tbl_rule "$GRID"
+  for (( j = OFF; j < NS && j < OFF + VIS; j++ )); do
+    human "${S_O[j]}"; co=$H
+    money "${S_K[j]}"; cc=$M
+    bar "${S_O[j]}" "$maxo" "$barw"
+    local ttl="${S_T[j]:0:14}" sid="${S_SESS[j]:0:8}" st="${S_F[j]:5:11}"
+    lm="${S_L[j]:5:11}"; [[ -z $lm ]] && lm="-"
+    fl=""; [[ $CHG_S == *"|${S_SESS[j]}|"* ]] && fl="$FLASH"
+    if (( j == SEL )); then
+      GT=("▸ $ttl" "$sid" "$st" "${S_N[j]}" "$co" "$cc" "$lm" "$BAR")
+      GC=("${WHITE}${B}" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}")
+      tbl_row "$BG_SEL"
+    else
+      GT=("$ttl" "$sid" "$st" "${S_N[j]}" "$co" "$cc" "$lm" "$BAR")
+      GC=("${WHITE}${B}" "${GRY}$fl" "${GRY}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${GRY}$fl" "$CUR_C")
+      tbl_row ""
+    fi
+    (( j < NS - 1 && j < OFF + VIS - 1 )) && tbl_rule "$GRID"
+  done
+  tbl_rule "$GRID" bottom
+}
+
+render_table() {   # models of one session (detail) or all models (global)
+  local mx=0 tn=0 ti=0 to=0 tcr=0 tcw=0 tk=0 m n i o cr cw kc pct hi ho mc cols barw fl
+  cols=$TCOLS
+  flash_step
+  barw=$(( cols - 82 )); (( barw < 4 )) && barw=4; (( barw > 30 )) && barw=30
+  read -r tn ti to tcr tcw mx tk < <(awk -F'\t' '{n+=$2;i+=$3;o+=$4;cr+=$5;cw+=$6;kc+=$7; if($4>m)m=$4}
+        END{print n+0, i+0, o+0, cr+0, cw+0, m+0, kc+0}' "$TABLE")
+  header "$TITLE" "$ACC"
+  add "  ${GRY}${SUB}${R}"
+  add ""
+  GW=(16 9 9 9 6 10 "$barw"); GA=(l r r r r r l)
+  GT=("MODEL" "MESSAGES" "INPUT" "OUTPUT" "OUT%" "EST.COST" "OUTPUT SHARE")
+  GC=("${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}" "${B}${GRY}")
+  tbl_rule "$GRID" top
+  tbl_row ""
+  tbl_rule "$GRID"
+  while IFS=$'\t' read -r m n i o cr cw kc; do
+    mcolor "$m"
+    human "$i"; hi=$H
+    human "$o"; ho=$H
+    money "$kc"; mc=$M
+    pct=$(( to > 0 ? o * 100 / to : 0 ))
+    bar "$o" "$mx" "$barw"
+    fl=""
+    if [[ $VIEW == detail ]]; then [[ $CHG_M == *"|$DS/$m|"* ]] && fl="$FLASH"
+    else [[ $CHG_M == *"/$m|"* ]] && fl="$FLASH"; fi
+    GT=("${m:0:16}" "$n" "$hi" "$ho" "${pct}%" "$mc" "$BAR")
+    GC=("${C}${B}" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "${WHITE}$fl" "$C")
+    tbl_row ""
+  done < "$TABLE"
+  tbl_rule "$GRID"
+  human "$ti"; hi=$H; human "$to"; ho=$H; money "$tk"
+  GT=("TOTAL" "$tn" "$hi" "$ho" "100%" "$M" "")
+  GC=("${B}${WHITE}" "${B}${WHITE}" "${B}${WHITE}" "${B}${WHITE}" "${B}${WHITE}" "${B}${WHITE}" "")
+  tbl_row ""
+  tbl_rule "$GRID" bottom
+}
+
+# human-readable number without touching H (used inside printf -v)
+
+render_limits() {
+  local label pct reset remain upd stale start state m n i o cr cw c line nums hi ho hcr hcw
+  header "Account Limits" "$YEL"
+  add ""
+  if [[ -n ${SNAP_MSG:-} ]]; then add "${GRY}  ${SNAP_MSG}"; add ""; fi
+  if [[ ! -s "$TMP/limits_meta.tsv" ]]; then
+    add "${YEL}  no rate-limit snapshot yet"
+    if snapshot_hook_installed; then
+      add "${GRY}  The status line writes it when Claude Code runs in a terminal (CLI)."
+      add "${GRY}  Send one message there, then press a."
+    else
+      add "${GRY}  Press a to install the status-line hook."
+    fi
+    return
+  fi
+  while IFS=$'\t' read -r label pct reset remain upd stale start state; do
+    local pc=$pct
+    [[ $pc == "-" ]] && pc=0
+    local col=$GRN; (( pc >= 40 )) && col=$YEL; (( pc >= 60 )) && col=$MAG; (( pc >= 75 )) && col=$RED
+    bar "$pc" 100 24
+    add "${B}${WHITE}${label} window  ${col}${BAR}${R}  ${col}${B}${pct}%${R} ${GRY}used"
+    case $state in
+      ok)
+        local warn=""; [[ $stale == 1 ]] && warn="  ${RED}snapshot old: send a message in Claude Code to refresh${R}"
+        local when="(in ${WHITE}${remain}${GRY})"; [[ $remain == passed ]] && when="(reset passed: send a message in Claude Code)"
+        add "${GRY}   resets ${WHITE}${reset}${GRY} ${when}   updated ${upd}${warn}" ;;
+      nodata)  add "${GRY}   no ${label} data reported yet" ;;
+      *)       add "${GRY}   reset time unknown" ;;
+    esac
+    if [[ $state == ok ]]; then
+      printf -v line "   %-18s %8s %9s %9s %10s %11s %10s" "MODEL" "MESSAGES" "INPUT" "OUTPUT" "CACHE-READ" "CACHE-WRITE" "OVERALL"
+      add "${B}${GRY}${line}"
+      local any=0
+      while IFS=$'\t' read -r wl m n i o cr cw c; do
+        [[ $wl == "$label" ]] || continue
+        any=1
+        mcolor "$m"
+        human "$i"; hi=$H; human "$o"; ho=$H; human "$cr"; hcr=$H; human "$cw"; hcw=$H; money "$c"
+        printf -v nums "%8s %9s %9s %10s %11s %10s" "$n" "$hi" "$ho" "$hcr" "$hcw" "$M"
+        printf -v line "%-18s" "${m:0:18}"
+        add "   ${C}${B}${line}${R} ${WHITE}${nums}"
+      done < "$TMP/limits_rows.tsv"
+      (( any == 0 )) && add "${GRY}   no messages in this window"
+
+      printf -v line "   %-18s %-20s %8s %9s %10s  %s" "SESSION" "PROJECT" "MESSAGES" "OUTPUT" "OVERALL" "TITLE"
+      add "${B}${GRY}${line}"
+      local sn=0
+      while IFS=$'\t' read -r wl sp sid st n i o cr c; do
+        [[ $wl == "$label" ]] || continue
+        sn=$(( sn + 1 )); (( sn > 8 )) && continue
+        human "$o"; ho=$H; money "$c"
+        printf -v line "   %-18s %-20s %8s %9s %10s  " "${sid:0:8}" "${sp:0:20}" "$n" "$ho" "$M"
+        add "${GRY}${line}${WHITE}${st}${R}"
+      done < "$TMP/limits_sess.tsv"
+      (( sn == 0 )) && add "${GRY}   no sessions in this window"
+      (( sn > 8 )) && add "${GRY}   +$(( sn - 8 )) more sessions"
+    fi
+    add ""
+  done < "$TMP/limits_meta.tsv"
+}
+
+snapshot_hook_installed() {
+  local sl="$CLAUDE_HOME/statusline-command.sh"
+  [[ -f $sl ]] && grep -q '>>> claude-usage snapshot' "$sl"
+}
+
+# TUI 'a': install the status-line hook if it is missing. Runs in a subshell so
+# a die() inside install-snapshot cannot exit the TUI. Sets SNAP_MSG for the view.
+ensure_snapshot() {
+  SNAP_MSG=""
+  [[ -s $RATEF ]] && return 0
+  snapshot_hook_installed && return 0
+  if [[ ! -f $CLAUDE_HOME/statusline-command.sh ]]; then
+    SNAP_MSG="no $CLAUDE_HOME/statusline-command.sh: create a status line first (claude-usage install-snapshot prints the block)"
+    return 0
+  fi
+  local out rc=0
+  out="$( cmd_install_snapshot 2>&1 )" || rc=$?
+  if (( rc == 0 )); then
+    SNAP_MSG="status-line hook installed. Send one message in a terminal Claude Code session, then press a."
+  else
+    SNAP_MSG="auto install failed: $(head -1 <<<"$out")"
+  fi
+}
+
+# Runs Claude Code in this terminal. The TUI leaves the alternate screen and restores
+# the saved tty settings, so claude gets a normal terminal. When claude exits, the TUI resumes.
+open_claude() {
+  local bin; bin="$(command -v claude 2>/dev/null)"
+  [[ -z $bin ]] && { STATUS="claude not found on PATH"; return; }
+  printf '\033[?1006l\033[?1000l' 2>/dev/null
+  tput cnorm 2>/dev/null; tput rmcup 2>/dev/null
+  [ -n "$SAVED_STTY" ] && stty "$SAVED_STTY" 2>/dev/null
+  "$bin"
+  stty -echo 2>/dev/null; tput smcup 2>/dev/null; tput civis 2>/dev/null
+  printf '\033[?1000h\033[?1006h' 2>/dev/null
+  STATUS="back from claude"
+}
+
+open_limits() {
+  extract || ERR="$(head -1 "$TMP/err" 2>/dev/null)"
+  VIEW=limits
+  ensure_snapshot
+}
+
+# bottom panel: status / prompt line and key buttons, always on the last two rows
+keybar() {  # args: "key|label" pairs; drops trailing buttons that do not fit the width
+  local cols pair key label line="" vis=0 w
+  cols=$TCOLS
+  for pair in "$@"; do
+    key=${pair%%|*}; label=${pair#*|}
+    w=$(( ${#key} + ${#label} + 7 ))
+    (( vis + w > cols )) && break
+    line+="${KEYBG}${KEYFG}${B} ${key} ${R} ${GRY}${label}${R}    "
+    vis=$(( vis + w ))
+  done
+  KEYLINE="$line"
+}
+
+# One frame. Every row is written with an absolute cursor position and erased to the end
+# of the line, so the terminal never scrolls and frames never stack, whatever the emulator.
+# one line inside the frame: "│ content<pad> │", padded to the inner width IW
+# visible text of an ANSI-coloured string (loop, not an extglob pattern: that took ~80 ms per line in bash 3.2)
+strip_ansi() {
+  local rest=$1 plain="" esc=$'\033['
+  while [[ $rest == *"$esc"* ]]; do
+    plain+=${rest%%"$esc"*}; rest=${rest#*"$esc"}; rest=${rest#*m}
+  done
+  PLAIN="$plain$rest"
+}
+
+box_line() {  # sets BOXL (no subshell: a $(...) per row was slow)
+  local s=$1 pad="" n
+  strip_ansi "$s"
+  n=$(( IW - ${#PLAIN} )); (( n < 0 )) && n=0
+  printf -v pad '%*s' "$n" ''
+  BOXL="${GRID}│${R} ${s}${R}${pad} ${GRID}│${R}"
+}
+
+# window size from the controlling tty (tput inside $(...) can miss it and fall back to 100x24)
+term_size() {
+  local sz
+  sz=$(stty size 2>/dev/null </dev/tty) || sz=""
+  if [[ $sz == *" "* ]]; then SH=${sz%% *}; SW=${sz##* }
+  else SW=$(tput cols 2>/dev/null || echo 100); SH=$(tput lines 2>/dev/null || echo 24); fi
+}
+
+# One frame, sized to the terminal: a box around the whole window. Top = body, then a rule,
+# then the status line and the key buttons pinned to the bottom two rows inside the box.
+# Every row is written at an absolute position, so the box follows window resizes each tick.
+# window geometry for one frame: SW x SH screen, IW inner width, cap body rows (box = rows 1..SH)
+frame_setup() {
+  term_size
+  (( SW < 40 )) && SW=40
+  (( SH < 12 )) && SH=12
+  IW=$(( SW - 4 ))
+  cap=$(( SH - 5 ))
+  TCOLS=$IW; TROWS=$(( SH - 2 ))
+}
+
+# draw the box from BODY[0..FN-1], FOOT (status row) and KEYLINE (last row)
+draw_frame() {
+  local n r out="" hl
+  n=$FN
+  (( n > cap )) && n=$cap
+  (( n < 0 )) && n=0
+  printf -v hl '%*s' $(( SW - 2 )) ''; hl=${hl// /─}
+  # size changed (window resized): wipe old frame text, it would otherwise stay around the new box
+  if [[ $SW != "${LAST_SW:-}" || $SH != "${LAST_SH:-}" ]]; then
+    out+=$'\033[2J'; LAST_SW=$SW; LAST_SH=$SH
+  fi
+  out+=$'\033[1;1H'"${GRID}╭${hl}╮${R}${EOL}"
+  for (( r = 0; r < cap; r++ )); do
+    local c=""
+    (( r < n )) && c="${BODY[r]}"
+    box_line "$c"
+    out+=$'\033['"$(( r + 2 ))"$';1H'"$BOXL"
+  done
+  out+=$'\033['"$(( SH - 3 ))"$';1H'"${GRID}├${hl}┤${R}"
+  box_line "$FOOT"; out+=$'\033['"$(( SH - 2 ))"$';1H'"$BOXL"
+  box_line "$KEYLINE"; out+=$'\033['"$(( SH - 1 ))"$';1H'"$BOXL"
+  out+=$'\033['"$SH"$';1H'"${GRID}╰${hl}╯${R}${EOL}"
+  printf '%s' "$out"
+}
+
+render() {
+  BODY=(); FN=0; KEYLINE=""; FOOT=""
+  frame_setup
+  case $VIEW in
+    projects) render_projects ;;
+    sessions) render_sessions ;;
+    limits)   render_limits ;;
+    *)        render_table ;;
+  esac
+  if [[ -n $PROMPT ]]; then FOOT="${RED}${B} $PROMPT${R}"
+  elif [[ -n $STATUS ]]; then FOOT="${GRN} $STATUS${R}"; fi
+  case $VIEW in
+    projects) keybar "↑↓|move" "PgUp/PgDn|page" "⏎|open" "G|all models" "A|account limits" "Q|quit" ;;
+    sessions) keybar "↑↓|move" "⏎|open" "B|backup" "D|delete forever" "ESC|back" "G|all models" "A|account limits" "Q|quit" ;;
+    detail)   keybar "ESC|back" "P|projects" "G|all models" "A|account limits" "Q|quit" ;;
+    global)   keybar "ESC|back" "P|projects" "A|account limits" "Q|quit" ;;
+    limits)   keybar "ESC|back" "A|account limits" "I|open claude" "Q|quit" ;;
+  esac
+  draw_frame
+}
+
+# ---------- input ----------
+read_key() {
+  K=""
+  local rc=0 start=$SECONDS
+  IFS= read -rsn1 -t "$ANIM_DT" K; rc=$?
+  if (( rc != 0 )) && [[ -z $K ]]; then
+    # timeout (bash 4+: rc>128, bash 3.2: rc=1) vs closed stdin (fails at once)
+    if (( rc > 128 || SECONDS - start >= 1 )); then K="__TICK__"; return; fi
+    K=q; return
+  fi
+  # Persian letters are 2-byte UTF-8 (lead byte D8-DB). Read the second byte, then map the
+  # letter to the Latin key at the same position on the Persian keyboard layout.
+  case $K in
+    $'\xd8'|$'\xd9'|$'\xda'|$'\xdb')
+      local kp=""; IFS= read -rsn1 -t 1 kp; K="$K$kp"
+      case $K in
+        ض) K=q ;; ص) K=w ;; ث) K=e ;; ق) K=r ;; ف) K=t ;; غ) K=y ;; ع) K=u ;; ه) K=i ;; خ) K=o ;; ح) K=p ;;
+        ش) K=a ;; س) K=s ;; ی|ي) K=d ;; ب) K=f ;; ل) K=g ;; ا) K=h ;; ت) K=j ;; ن) K=k ;; م) K=l ;;
+        ظ) K=z ;; ط) K=x ;; ز) K=c ;; ر) K=v ;; ذ) K=b ;; د) K=n ;; پ) K=m ;;
+      esac ;;
+  esac
+  if [[ $K == $'\033' ]]; then
+    # Bytes after ESC: arrows and PgUp/PgDn arrive in the same write. Read what is there, wait at
+    # most 0.1 s (stty min 0 time 1), so a bare ESC (back) answers at once. bash 3.2 read -t is integer-only.
+    local k2="" saved
+    saved="$(stty -g 2>/dev/null)"
+    stty -icanon min 0 time 1 2>/dev/null
+    k2="$(dd bs=32 count=1 2>/dev/null)"
+    [ -n "$saved" ] && stty "$saved" 2>/dev/null
+    K="$K$k2"
+  fi
+}
+
+cur_len() {
+  case $VIEW in
+    projects) LEN=$NP ;;
+    sessions) LEN=$NS ;;
+    *)        LEN=0 ;;
+  esac
+}
+
+# ---------- delete ----------
+# Session files: <claude>/projects/<proj>/<id>.jsonl, <claude>/projects/<proj>/<id>/,
+#                <claude>/file-history/<id>, <claude>/session-env/<id>
+# mode=move  -> $DELDIR/<stamp>-<id>/   (recoverable)
+# mode=purge -> rm -rf                  (gone for good)
+do_delete() {
+  local sid=$1 mode=$2 home="${ROOT%/projects}" item dest
+  local -a items=()
+  if ! [[ $sid =~ ^[0-9a-fA-F-]{36}$ ]]; then STATUS="refused: bad session id"; return; fi
+  for item in "$ROOT"/*/"$sid".jsonl "$ROOT"/*/"$sid" "$home/file-history/$sid" "$home/session-env/$sid"; do
+    [[ -e $item ]] && items+=("$item")
+  done
+  if (( ${#items[@]} == 0 )); then STATUS="nothing on disk for ${sid:0:8}"; return; fi
+
+  if [[ $mode == move ]]; then
+    dest="$DELDIR/$(date +%Y%m%d-%H%M%S)-$sid"
+    mkdir -p "$dest" || { STATUS="cannot create $dest"; return; }
+    for item in "${items[@]}"; do mv -- "$item" "$dest/" 2>/dev/null; done
+    STATUS="moved ${#items[@]} item(s) to $dest"
+  else
+    for item in "${items[@]}"; do rm -rf -- "$item"; done
+    STATUS="permanently deleted ${sid:0:8}"
+  fi
+  reopen_after_delete
+}
+
+reopen_after_delete() {
+  local prev=$SEL idx=-1 i
+  load_all
+  for (( i = 0; i < NP; i++ )); do
+    if [[ ${P_NAME[i]} == "$CUR_P" ]]; then idx=$i; break; fi
+  done
+  if (( idx < 0 )); then VIEW=projects; SEL=0; OFF=0; return; fi
+  SEL=$idx; open_project
+  SEL=$prev; (( SEL > NS - 1 )) && SEL=$(( NS - 1 )); (( SEL < 0 )) && SEL=0
+  OFF=0
+}
+
+# ---------- live refresh ----------
+# Re-extract only when a transcript or the status-line snapshot changed since the last load.
+changed_since_load() {
+  [[ -n $(find "$ROOT" -name '*.jsonl' -newer "$TMP/stamp" -print -quit 2>/dev/null) ]] && return 0
+  [[ -f $RATEF && $RATEF -nt "$TMP/stamp" ]] && return 0
+  return 1
+}
+
+find_project() {   # name -> index in P_* or -1
+  local i
+  for (( i = 0; i < NP; i++ )); do
+    if [[ ${P_NAME[i]} == "$1" ]]; then echo "$i"; return; fi
+  done
+  echo -1
+}
+
+tick_refresh() {
+  changed_since_load || return 0
+  local v=$VIEW cp=$CUR_P sel=$SEL off=$OFF ds=$DS idx i
+  cp "$TMP/projects.tsv" "$TMP/projects.prev" 2>/dev/null
+  cp "$TMP/sessions.tsv" "$TMP/sessions.prev" 2>/dev/null
+  cp "$TMP/models.tsv" "$TMP/models.prev" 2>/dev/null
+  load_all
+  # rows whose numbers or dates changed: |name|name| for projects, |session id|... for sessions
+  CHG_P="|$(awk -F'\t' 'NR==FNR{p[$1]=$0; next} !($1 in p) || p[$1]!=$0 {print $1}' "$TMP/projects.prev" "$TMP/projects.tsv" 2>/dev/null | paste -sd'|' -)|"
+  CHG_S="|$(awk -F'\t' 'NR==FNR{p[$1 $2]=$0; next} !(($1 $2) in p) || p[$1 $2]!=$0 {print $2}' "$TMP/sessions.prev" "$TMP/sessions.tsv" 2>/dev/null | paste -sd'|' -)|"
+  # models: changed session/model pairs, as |session/model|...|
+  CHG_M="|$(awk -F'\t' 'NR==FNR{p[$1 $2 $3]=$0; next} !(($1 $2 $3) in p) || p[$1 $2 $3]!=$0 {print $2"/"$3}' "$TMP/models.prev" "$TMP/models.tsv" 2>/dev/null | paste -sd'|' -)|"
+  [[ $CHG_P == "||" && $CHG_S == "||" && $CHG_M == "||" ]] || CHG_TICK=$TICKS
+  case $v in
+    projects) VIEW=projects; SEL=$sel; OFF=$off ;;
+    limits)   VIEW=limits ;;
+    global)   open_global ;;
+    sessions|detail)
+      idx=$(find_project "$cp")
+      if (( idx < 0 )); then VIEW=projects; SEL=0; OFF=0; return; fi
+      SEL=$idx; open_project
+      idx=-1
+      for (( i = 0; i < NS; i++ )); do
+        if [[ ${S_SESS[i]} == "$ds" ]]; then idx=$i; break; fi
+      done
+      if [[ $v == detail && $idx -ge 0 ]]; then
+        SEL=$idx; open_session
+      else
+        VIEW=sessions; SEL=$sel; OFF=$off
+      fi ;;
+  esac
+}
+
+# ---------- splash: Claude Code mascot + wordmark, 3 s ----------
+# Masks rasterized from claudecode-color.svg (icon) and claudecode-text.svg (wordmark),
+# 1 bit per unit: '1' = filled. Regenerate with scratchpad logo/rast.py.
+ICON_W=24
+ICON_H=15
+ICON_ROWS=(
+  "000111111111111111111000"
+  "000111111111111111111000"
+  "000111111111111111111000"
+  "000111011111111110111000"
+  "000111011111111110111000"
+  "000111011111111110111000"
+  "111111111111111111111111"
+  "111111111111111111111111"
+  "111111111111111111111111"
+  "000111111111111111111000"
+  "000111111111111111111000"
+  "000111111111111111111000"
+  "000011011000000110110000"
+  "000011011000000110110000"
+  "000011011000000110110000"
+)
+
+SPL_MIN_MS=1000
+SPL_HOP=2
+
+# icon_build ROW... -> ICON_OUT: bitmap rows (strings of 0/1, ICON_W wide) as half-block cells
+icon_build() {
+  local -a rows=("$@")
+  local r c top bot ch
+  ICON_OUT=()
+  for (( r = 0; r < ICON_CH_H; r++ )); do
+    for (( c = 0; c < ICON_W; c++ )); do
+      top=0; bot=0
+      (( 2*r < ICON_H ))   && [[ ${rows[2*r]:c:1} == 1 ]]   && top=1
+      (( 2*r+1 < ICON_H )) && [[ ${rows[2*r+1]:c:1} == 1 ]] && bot=1
+      if (( top && bot )); then ch="█"; elif (( top )); then ch="▀"; elif (( bot )); then ch="▄"; else ch=" "; fi
+      ICON_OUT[r*ICON_W+c]="$ch"
+    done
+  done
+}
+
+splash_init() {
+  local r c k top bot ch
+  if (( COLOR_ON )); then
+    SPL_ORANGE=$'\033[38;5;173m'; SPL_HEAD=$'\033[38;5;209m'; SPL_DIM=$'\033[38;5;240m'
+    SPL_WHITE=$'\033[1m\033[38;5;255m'
+  else
+    SPL_ORANGE=""; SPL_HEAD=""; SPL_DIM=""; SPL_WHITE=""
+  fi
+  # icon -> half-block cells (2 bitmap rows per terminal row), three eye states for the live blink:
+  # ICON_CELL open, ICON_CELL_HALF eyes half closed, ICON_CELL_BLINK eyes closed. Eyes are bitmap
+  # columns 6 and 17 on rows 3-5; closing fills row 3 (half) then row 5 (closed, row 4 stays a line).
+  ICON_CH_H=$(( (ICON_H + 1) / 2 ))
+  local -a BR=("${ICON_ROWS[@]}")
+  icon_build "${BR[@]}"; ICON_CELL=("${ICON_OUT[@]}")
+  BR[3]="${BR[3]:0:6}1${BR[3]:7:10}1${BR[3]:18}"
+  icon_build "${BR[@]}"; ICON_CELL_HALF=("${ICON_OUT[@]}")
+  BR[5]="${BR[5]:0:6}1${BR[5]:7:10}1${BR[5]:18}"
+  icon_build "${BR[@]}"; ICON_CELL_BLINK=("${ICON_OUT[@]}")
+  SPL_BW=$ICON_W; SPL_BH=$ICON_CH_H
+  # wordmark: small 2-row block font, built once
+  local word="CLAUDE CODE USAGE" l1="" l2="" i ch
+  for (( i = 0; i < ${#word}; i++ )); do
+    ch="${word:i:1}"
+    splash_glyph "$ch"
+    l1+="$G1 "; l2+="$G2 "
+  done
+  TEXT_CH_H=2; TEXT_W=$(( ${#l1} - 1 ))
+  TEXT_LINE=("${SPL_WHITE}${l1% }${R}" "${SPL_WHITE}${l2% }${R}")
+  SPLASH_BOUNCE=(0 1 2 3 3 2 1 0)   # icon hop, rows above its resting place
+}
+
+splash_spaces() {  # $1 = count -> SP (no subshell)
+  SP=""
+  local i
+  for (( i = 0; i < $1; i++ )); do SP+=" "; done
+}
+
+splash_glyph() {  # $1 = character -> G1 / G2 (two rows of a 3-column block font)
+  case $1 in
+    C) G1="█▀▀"; G2="█▄▄" ;;
+    L) G1="█  "; G2="█▄▄" ;;
+    A) G1="▄▀█"; G2="█▀█" ;;
+    U) G1="█ █"; G2="█▄█" ;;
+    D) G1="█▀▄"; G2="█▄▀" ;;
+    E) G1="█▀▀"; G2="█▄▄" ;;
+    O) G1="█▀█"; G2="█▄█" ;;
+    S) G1="▄▀▀"; G2="▄▄▀" ;;
+    G) G1="█▀▀"; G2="█▄█" ;;
+    *) G1="   "; G2="   " ;;
+  esac
+}
+
+splash_draw() {  # $1 = animation frame, $2 = progress 0..100. Same framed box as the dashboard.
+  local f=$1 pct=$2 show_text=0 hop top left r c ch line y iy bar_w=30 filled bar="" j
+  local -a cell=() L=()
+  frame_setup
+  hop=$(( SPL_HOP ))                                   # rows of room the icon hops in
+  (( cap >= SPL_BH + hop + TEXT_CH_H + 3 )) && show_text=1
+  local content=$(( SPL_BH + hop + (show_text ? TEXT_CH_H + 1 : 0) ))
+  top=$(( (cap - content) / 2 )); (( top < 0 )) && top=0
+  iy=$(( top + hop - SPLASH_BOUNCE[f % ${#SPLASH_BOUNCE[@]}] ))   # icon row: bounces up and down
+  for (( r = 0; r < SPL_BH; r++ )); do
+    for (( c = 0; c < SPL_BW; c++ )); do
+      ch="${ICON_CELL[r*ICON_W + c]}"
+      [[ $ch == " " || -z $ch ]] && continue
+      cell[r*SPL_BW+c]="${SPL_ORANGE}${ch}${R}"
+    done
+  done
+  left=$(( (IW - SPL_BW) / 2 )); (( left < 0 )) && left=0
+  splash_spaces "$left"
+  for (( r = 0; r < SPL_BH; r++ )); do
+    line="$SP"
+    for (( c = 0; c < SPL_BW; c++ )); do
+      if [[ -n ${cell[r*SPL_BW+c]} ]]; then line+="${cell[r*SPL_BW+c]}"; else line+=" "; fi
+    done
+    L[iy + r]="$line"
+  done
+  y=$(( top + hop + SPL_BH + 1 ))
+  if (( show_text )); then
+    left=$(( (IW - TEXT_W) / 2 )); (( left < 0 )) && left=0
+    splash_spaces "$left"
+    for (( r = 0; r < TEXT_CH_H; r++ )); do
+      L[y + r]="$SP${TEXT_LINE[r]}"
+    done
+  fi
+  BODY=()
+  for (( r = 0; r < cap; r++ )); do BODY[r]="${L[r]:-}"; done
+  FN=$cap
+  filled=$(( pct * bar_w / 100 ))
+  for (( j = 0; j < bar_w; j++ )); do
+    if (( j < filled )); then bar+="${SPL_ORANGE}█"; else bar+="${SPL_DIM}░"; fi
+  done
+  splash_spaces $(( (IW - bar_w - 5) / 2 ))
+  FOOT="$SP${bar}${R}  ${pct}%"
+  draw_frame
+}
+
+splash_now() {  # milliseconds, one fork per call (bash 3.2 has no sub-second clock)
+  /usr/bin/perl -MTime::HiRes=time -e 'printf "%d", time*1000' 2>/dev/null || echo 0
+}
+
+splash_run() {  # the whole splash lasts SPL_MIN_MS: loading runs inside that time, the animation fills the rest
+  local f=0 pct now t0
+  splash_init
+  term_size; TCOLS=$SW; TROWS=$SH
+  printf '\033[H\033[2J'
+  t0=$(splash_now)
+  splash_draw 0 0
+  load_all
+  while :; do
+    now=$(splash_now)
+    pct=$(( (now - t0) * 100 / SPL_MIN_MS ))
+    (( pct >= 100 )) && break
+    f=$(( f + 1 ))
+    splash_draw "$f" "$pct"
+    sleep 0.08
+  done
+  splash_draw "$f" 100
+}
+
+# ---------- TUI ----------
+run_tui() {
+  init_colors
+  VIEW=projects; SEL=0; OFF=0; VIS=10; BODY=(); FN=0; ERR=""; CUR_P=""; PO=0; FRAME=0; TICKS=0
+  PACT=""; PROMPT=""; STATUS=""; DEL_ID=""
+  SAVED_STTY="$(stty -g 2>/dev/null)"
+  TUI_ON=1
+  tput smcup 2>/dev/null; tput civis 2>/dev/null
+  printf '\033[?1000h\033[?1006h' 2>/dev/null   # mouse: left click on a list header sorts
+  stty -echo 2>/dev/null
+  if [[ -t 1 ]]; then splash_run; else load_all; fi
+
+  while :; do
+    render
+
+
+    read_key
+    if [[ $K == $'\033[<'* ]]; then mouse_event; continue; fi
+    if [[ $K == __TICK__ ]]; then   # one animation step; data reloads every TICK seconds
+      TICKS=$(( TICKS + 1 ))
+      FRAME=$(( TICKS / ANIM_SUB ))
+      (( TICKS % (ANIM_SUB * TICK) == 0 )) && [[ -z $PACT ]] && tick_refresh
+      continue
+    fi
+    cur_len
+    STATUS=""
+
+    if [[ $PACT == move || $PACT == purge ]]; then   # y confirms, anything else cancels
+      local mode=$PACT
+      PACT=""; PROMPT=""
+      if [[ $K == [yY] ]]; then do_delete "$DEL_ID" "$mode"; else STATUS="cancelled"; fi
+      continue
+    fi
+
+    case "$K" in
+      b|B)  if [[ $VIEW == sessions ]] && (( NS > 0 )); then
+            DEL_ID=${S_SESS[SEL]}; PACT=move
+            PROMPT="move session ${DEL_ID:0:8} \"${S_T[SEL]:0:40}\" to backup? [y/N]"
+          fi ;;
+      d|D)  if [[ $VIEW == sessions ]] && (( NS > 0 )); then
+            DEL_ID=${S_SESS[SEL]}; PACT=purge
+            PROMPT="PERMANENT delete session ${DEL_ID:0:8} \"${S_T[SEL]:0:40}\"? [y/N]"
+          fi ;;
+      $'\033[A'|k) if (( LEN > 0 && SEL > 0 )); then SEL=$(( SEL - 1 )); fi ;;
+      $'\033[B'|j) if (( LEN > 0 && SEL < LEN - 1 )); then SEL=$(( SEL + 1 )); fi ;;
+      $'\033[5~')  if (( LEN > 0 )); then SEL=$(( SEL - VIS )); (( SEL < 0 )) && SEL=0; fi ;;
+      $'\033[6~')  if (( LEN > 0 )); then SEL=$(( SEL + VIS )); (( SEL > LEN - 1 )) && SEL=$(( LEN - 1 )); fi ;;
+      '')          # Enter
+        case $VIEW in
+          projects) (( NP > 0 )) && open_project ;;
+          sessions) (( NS > 0 )) && open_session ;;
+        esac ;;
+      $'\033'|h|$'\177')  # back
+        case $VIEW in
+          detail) VIEW=sessions; SEL=$(( SEL < NS ? SEL : 0 )) ;;
+          sessions|global|limits) VIEW=projects; SEL=0; OFF=0 ;;
+        esac ;;
+      p|P) VIEW=projects; SEL=0; OFF=0 ;;
+      a|A) open_limits ;;
+      i|I) if [[ $VIEW == limits ]]; then open_claude; fi ;;
+      g|G) open_global ;;
+      r|R) load_all; VIEW=projects; SEL=0; OFF=0 ;;
+      q|Q) break ;;
+    esac
+  done
+}
+
+# ---------- plain-text commands ----------
+cmd_report() {
+  local project="" since="" csv="" p
+  while (( $# )); do
+    case $1 in
+      --project) project=$2; shift 2 ;;
+      --since)   since=$2; shift 2 ;;
+      --csv)     csv=$2; shift 2 ;;
+      *) die "report: unknown option '$1'" ;;
+    esac
+  done
+  [[ -n $since ]] && ! [[ $since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && die "--since needs YYYY-MM-DD"
+  p=$(printf '%s' "$project" | tr '[:upper:]' '[:lower:]')
+
+  export CU_SINCE="$since" CU_CSV="$csv" CU_PRICES="$PRICE_FILE"
+  extract || die "extract failed: $(head -1 "$TMP/err" 2>/dev/null)"
+  build_projects
+  [[ -n $csv ]] && echo "CSV written: $csv"
+
+  echo; echo "== By model ${project:+(project ~ $project)} =="
+  printf '%-22s %8s %10s %10s %12s %12s %10s\n' MODEL MSGS INPUT OUTPUT CACHE-R CACHE-W EST.COST
+  awk -F'\t' -v p="$p" '(p=="" || index(tolower($1), p)) {k=$3; n[k]+=$4; i[k]+=$5; o[k]+=$6; cr[k]+=$7; cw[k]+=$8; kc[k]+=$9}
+       END{for(k in n) printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\n", k, n[k], i[k], o[k], cr[k], cw[k], kc[k]}' "$TMP/models.tsv" \
+    | sort -t$'\t' -k4,4nr | print_plain_rows 22 model
+
+  echo; echo "== By project =="
+  printf '%-26s %8s %8s %10s %10s %12s %12s %10s\n' PROJECT SESSIONS MSGS INPUT OUTPUT CACHE-R CACHE-W EST.COST
+  awk -F'\t' -v p="$p" '(p=="" || index(tolower($1), p)) {print $1"\t"$2"\t"$3"\t"$4"\t"$5"\t"$6"\t"$7"\t"$10}' "$TMP/projects.tsv" \
+    | print_plain_rows 26 proj
+
+  echo; echo "== Top sessions (by output) =="
+  printf '%-26s %-8s %-16s %8s %10s %10s %10s  %s\n' PROJECT ID STARTED MSGS INPUT OUTPUT EST.COST TITLE
+  awk -F'\t' -v p="$p" '(p=="" || index(tolower($1), p))' "$TMP/sessions.tsv" | head -20 \
+    | while IFS=$'\t' read -r pr s n i o cr cw f l t kc; do
+        human "$i"; local hi=$H; human "$o"; local ho=$H; money "$kc"
+        printf '%-26s %-8s %-16s %8s %10s %10s %10s  %s\n' "${pr:0:26}" "${s:0:8}" "$f" "$n" "$hi" "$ho" "$M" "$t"
+      done
+
+  local up=0
+  [[ -s "$TMP/unpriced.txt" ]] && up=$(awk -F'\t' '{s+=$1} END{print s+0}' "$TMP/unpriced.txt")
+  (( up > 0 )) && { echo; echo "note: $up message(s) use models missing from $PRICE_FILE; they count as \$0 in EST.COST."; }
+  echo; echo "EST.COST is an estimate from list prices in $PRICE_FILE (cache 5m/1h split applied; batch, fast mode and data-residency multipliers not applied)."
+}
+
+# reads: key, a, b, c, d, e, f  (model rows) or proj rows; prints formatted
+# reads TSV rows from stdin and prints them aligned.
+#   kind=model: model n in out cr cw cost   kind=proj: proj nsess msgs in out cr cw cost
+print_plain_rows() {
+  local w=$1 kind=$2 k a b c d e f g
+  while IFS=$'\t' read -r k a b c d e f g; do
+    if [[ $kind == proj ]]; then
+      human "$c"; local hi=$H; human "$d"; local ho=$H; human "$e"; local hcr=$H; human "$f"; local hcw=$H
+      money "$g"
+      printf '%-*s %8s %8s %10s %10s %12s %12s %10s\n' "$w" "${k:0:$w}" "$a" "$b" "$hi" "$ho" "$hcr" "$hcw" "$M"
+    else
+      human "$b"; local hi=$H; human "$c"; local ho=$H; human "$d"; local hcr=$H; human "$e"; local hcw=$H
+      money "$f"
+      printf '%-*s %8s %10s %10s %12s %12s %10s\n' "$w" "${k:0:$w}" "$a" "$hi" "$ho" "$hcr" "$hcw" "$M"
+    fi
+  done
+}
+
+cmd_limits() {
+  init_colors
+  load_all
+  BODY=(); FN=0
+  render_limits
+  local i
+  for (( i = 0; i < FN; i++ )); do printf '%s\n' "${BODY[i]}${R}"; done
+}
+
+cmd_doctor() {
+  local ok="✔" bad="✘" j
+  echo "claude-usage $VERSION"
+  for j in python3 awk tput; do
+    if command -v "$j" >/dev/null; then echo "$ok $j"; else echo "$bad $j missing (required)"; fi
+  done
+  if command -v jq >/dev/null; then echo "$ok jq (status line hook)"; else echo "$bad jq missing (needed only by install-snapshot)"; fi
+  if [[ -d $ROOT ]]; then
+    echo "$ok projects dir: $ROOT ($(ls "$ROOT"/*/*.jsonl 2>/dev/null | wc -l | tr -d ' ') session files)"
+  else
+    echo "$bad projects dir not found: $ROOT"
+  fi
+  if [[ -f $RATEF ]]; then
+    echo "$ok rate-limit snapshot: $RATEF"
+  else
+    echo "- no rate-limit snapshot yet ($RATEF)"
+  fi
+  local sl="$CLAUDE_HOME/statusline-command.sh"
+  if [[ -f $sl ]] && grep -q '>>> claude-usage snapshot' "$sl"; then
+    echo "$ok status line hook installed in $sl"
+  else
+    echo "- status line hook not installed (run: claude-usage install-snapshot)"
+  fi
+  echo "- prices file (edit to change EST.COST): $PRICE_FILE"
+  echo "- data dir for deleted sessions: $DELDIR"
+}
+
+# snippet inserted after "input=$(cat)" in the status line script
+snapshot_snippet() {
+cat <<'SNIP'
+# >>> claude-usage snapshot (managed by claude-usage install-snapshot) >>>
+{ d="${CLAUDE_USAGE_DIR:-$HOME/.claude-usage}"; mkdir -p "$d" && jq -c '{updated: now, model: (.model.display_name // null), rate_limits: (.rate_limits // null)}' <<<"$input" > "$d/rate-limits.json.tmp" && mv "$d/rate-limits.json.tmp" "$d/rate-limits.json"; } 2>/dev/null || true
+# <<< claude-usage snapshot <<<
+SNIP
+}
+
+cmd_install_snapshot() {
+  local sl="$CLAUDE_HOME/statusline-command.sh"
+  if [[ ! -f $sl ]]; then
+    echo "No $sl found. Add this block to your status line script, right after the line: input=\$(cat)"
+    echo
+    snapshot_snippet
+    return 1
+  fi
+  command -v jq >/dev/null || die "jq is required by the status line hook (brew install jq)"
+  cp -p "$sl" "$sl.claude-usage.bak" || die "cannot back up $sl"
+  CU_SNIP="$(snapshot_snippet)" python3 - "$sl" <<'PY' || die "could not patch $sl (backup kept: $sl.claude-usage.bak)"
+import os, re, sys
+path = sys.argv[1]
+snip = os.environ["CU_SNIP"]
+lines = open(path, encoding="utf-8").read().split("\n")
+
+start = end = None
+for i, l in enumerate(lines):          # current managed block
+    if l.startswith("# >>> claude-usage snapshot"): start = i
+    if start is not None and l.startswith("# <<< claude-usage snapshot"): end = i; break
+if start is None:                      # older hand-written block (pre-markers)
+    for i, l in enumerate(lines):
+        if l.startswith("# snapshot account rate limits"):
+            start = i
+            for j in range(i, len(lines)):
+                if lines[j].startswith("} 2>/dev/null || true"): end = j; break
+            break
+
+if start is not None and end is not None:
+    lines[start:end + 1] = snip.split("\n")[:-1]
+else:
+    idx = next((i for i, l in enumerate(lines) if re.match(r'^input=\$\(cat\)\s*$', l)), None)
+    if idx is None: sys.exit("no 'input=$(cat)' line found")
+    lines[idx + 1:idx + 1] = snip.split("\n")[:-1]
+open(path, "w", encoding="utf-8").write("\n".join(lines))
+PY
+  echo "$sl patched (backup: $sl.claude-usage.bak)"
+  echo "Snapshot file: $RATEF"
+  echo "It updates on the next status line refresh (send a message in Claude Code)."
+}
+
+cmd_install() {
+  local dir="${1:-$HOME/.local/bin}"
+  mkdir -p "$dir" || die "cannot create $dir"
+  cp "$0" "$dir/claude-usage" && chmod +x "$dir/claude-usage"
+  echo "installed: $dir/claude-usage"
+  case ":$PATH:" in *":$dir:"*) ;; *) echo "note: $dir is not in PATH; add: export PATH=\"$dir:\$PATH\"" ;; esac
+}
+
+usage() {
+cat <<EOF
+claude-usage $VERSION - token usage dashboard for Claude Code
+
+Usage:
+  claude-usage                      interactive TUI
+  claude-usage report [options]     plain-text report
+      --project NAME                only projects whose name contains NAME
+      --since YYYY-MM-DD            only messages on/after this local date
+      --csv FILE                    also write one row per API message
+  claude-usage limits               5h / 7d window usage, reset times, per-model breakdown
+  claude-usage install-snapshot     add rate-limit snapshot hook to your status line
+  claude-usage doctor               check setup
+  claude-usage install [DIR]        copy this script to DIR (default ~/.local/bin)
+  claude-usage help | version
+
+TUI keys:
+  ↑/↓ j/k move   PgUp/PgDn page   Enter open   Esc back   p projects
+  g all models   a account limits  r reload   q quit
+  (sessions view) B move session to backup   D delete session forever
+
+Environment:
+  CLAUDE_HOME (~/.claude)  CLAUDE_PROJECTS  CLAUDE_USAGE_DIR (~/.claude-usage)
+  CLAUDE_RATE_LIMITS       NO_COLOR
+EOF
+}
+
+# ---------- entry ----------
+main() {
+  local cmd=${1:-tui}
+  (( $# )) && shift
+  case $cmd in
+    tui|"")
+      for d in python3 awk tput; do command -v "$d" >/dev/null || die "missing dependency: $d"; done
+      [[ -t 0 && -t 1 ]] || die "TUI needs an interactive terminal (try: claude-usage report)"
+      TMP="$(mktemp -d "${TMPDIR:-/tmp}/claude-usage.XXXXXX")" || die "mktemp failed"
+      run_tui ;;
+    report)
+      init_colors
+      TMP="$(mktemp -d "${TMPDIR:-/tmp}/claude-usage.XXXXXX")" || die "mktemp failed"
+      cmd_report "$@" ;;
+    limits)
+      TMP="$(mktemp -d "${TMPDIR:-/tmp}/claude-usage.XXXXXX")" || die "mktemp failed"
+      cmd_limits ;;
+    doctor)            cmd_doctor ;;
+    install-snapshot)  cmd_install_snapshot ;;
+    install)           cmd_install "$@" ;;
+    help|-h|--help)    usage ;;
+    version|-v|--version) echo "claude-usage $VERSION" ;;
+    *) echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
