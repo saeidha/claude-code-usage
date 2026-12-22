@@ -175,12 +175,14 @@ PRICE_HDR = ["model", "input", "output", "cache_w_5m", "cache_w_1h", "cache_read
              "tier_over", "tier_input", "tier_output", "tier_cache_w_5m", "tier_cache_w_1h", "tier_cache_read"]
 # USD per million tokens. tier_over = prompt tokens above which the tier_* prices apply (0 = no tier).
 PRICE_DEFAULTS = [
+    ("claude-opus-5-6",   4,  20, 5,     8,    0.20, 0, 0, 0, 0, 0, 0),
     ("claude-opus-5-5",   4,  20, 5,     8,    0.20, 0, 0, 0, 0, 0, 0),
     ("claude-opus-5",     5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
     ("claude-opus-4-8",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
     ("claude-opus-4-7",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
     ("claude-opus-4-6",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
     ("claude-opus-4-5",   5,  25, 6.25,  10,   0.50, 0, 0, 0, 0, 0, 0),
+    ("claude-sonnet-5-6", 2,  10, 2.5,   4,    0.10, 0, 0, 0, 0, 0, 0),
     ("claude-sonnet-5-5", 2,  10, 2.5,   4,    0.10, 0, 0, 0, 0, 0, 0),
     ("claude-sonnet-5",   2,  10, 2.5,   4,    0.20, 0, 0, 0, 0, 0, 0),
     ("claude-sonnet-4-6", 3,  15, 3.75,  6,    0.30, 0, 0, 0, 0, 0, 0),
@@ -223,6 +225,10 @@ def load_prices():
                     continue
     except OSError:
         pass
+    # Models added after prices.tsv was first written: fall back to the built-in list.
+    # Rows already in the file (user edits) always win.
+    for r in PRICE_DEFAULTS:
+        PRICES.setdefault(r[0], [float(x) for x in r[1:]])
 load_prices()
 
 def cost_micro(model, i, o, cr, c5, c1):
